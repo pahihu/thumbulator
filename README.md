@@ -27,8 +27,8 @@ based core. The thumbulator does not support thumb2 instructions at
 this time, if/when that happens it will likely be a separate simulator
 to keep the two separate, simple, and clean.
 
-The [memory-mapped I/O reference](doc/memory-mapped-io.md) covers the console,
-input events, SysTick, CPUID, X11 framebuffer, disk images, debug output and halt.
+The [memory-mapped I/O reference](memory-mapped-io.md) covers the console,
+input events, SysTick, CPUID, Fenster framebuffer, disk images, debug output and halt.
 
 Not necessarily cycle accurate to any real ARM core, it is designed
 around a 16 bit data bus model similar to running on a GBA, and
@@ -75,17 +75,32 @@ https://www.cs.miami.edu/~burt/learning/Csc521.141/Documents/arm_arm.pdf
 
 
 
-## Building with ESP-AT networking
+## Building Thumbulator
 
-Build the simulator on the host using the default Cosmopolitan compiler or a
-native POSIX C compiler. The simulator builds from `thumbulator.c` with libc
-and pthreads. Use `arm-none-eabi-gcc` to build the ARM firmware image.
+Build with GNU Make and a native C compiler. Fenster uses Win32 on Windows,
+AppKit on macOS, and Xlib on Linux. On Debian or Ubuntu, install `libx11-dev`
+for the graphical build.
 
-```sh
-make CC=cosmocc
-make clean
-make CC=cc
-```
+| Target | Build command |
+| --- | --- |
+| Linux or macOS | `make CC=cc` |
+| Windows in an MSYS2 MinGW shell | `make CC=gcc` |
+| Windows x86 or x86-64 cross-build | `make CC=i686-w64-mingw32-gcc` or `make CC=x86_64-w64-mingw32-gcc` |
+| Native headless | `make CC=cc GUI=0` |
+| Cosmopolitan headless | `make CC=cosmocc` |
+
+On Windows, use an MSYS2 MinGW shell whose GCC targets Windows, such as MINGW32
+or UCRT64. The build produces `thumbulator.exe` with the console, disk images,
+and ESP-AT networking available. Run `make clean` before changing compilers
+or the `GUI` setting.
+
+Start the GUI with `thumbulator -g 640x480 firmware.bin` (use
+`thumbulator.exe` on Windows). Omit `-g` to run a graphical build without a
+window. The window sends typed bytes and mouse presses to the guest console
+event queue. Closing it stops the simulator. The simulator still accepts
+`-h <disk.img>` for disks and `-p <port>` for a TCP console.
+
+Use `arm-none-eabi-gcc` to build Cortex-M firmware images.
 
 The ESP-AT protocol and socket transport are adapted from
 [Oberon07-tools](https://github.com/pahihu/Oberon07-tools) at

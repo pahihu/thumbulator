@@ -1,45 +1,45 @@
-################
-# The Cosmos
+# Use Cosmopolitan when installed. Native builds enable Fenster by default.
+ifeq ($(origin CC),default)
+ifneq ($(OS),Windows_NT)
+ifneq ($(shell command -v cosmocc 2>/dev/null),)
 CC = cosmocc
-OPTFLAGS = -O3 -fomit-frame-pointer
-LDFLAGS =
-################
-# UN*X
-# CC = gcc -flto
-# OPTFLAGS = -O3 -ffunction-sections -fdata-sections
-# LDFLAGS = -L /opt/X11/lib -lX11
-# LDSTRIP=-Wl,--gc-sections
-# STRIP=strip
-THREAD_FLAGS ?= -pthread
-CFLAGS = $(OPTFLAGS) -I /opt/X11/include -Wall $(THREAD_FLAGS)
-LDSTRIP=
-STRIP=:
-OS = $(shell uname)
-
-# Linux
-ifeq ($(OS),Linux)
-	CFLAGS += -D_XOPEN_SOURCE=500
 endif
-
-# Native macOS build. Leave the Cosmopolitan executable intact.
-ifeq ($(OS),Darwin)
-ifneq ($(notdir $(firstword $(CC))),cosmocc)
-	LDSTRIP=-Wl,-dead_strip
-	STRIP=strip
 endif
 endif
 
-thumbulator : thumbulator.o
-	$(CC) $(LDSTRIP) -o thumbulator $(CFLAGS) thumbulator.o $(LDFLAGS)
-	$(STRIP) -S -x thumbulator
-	ls -l thumbulator
+OPTFLAGS ?= -O3 -fomit-frame-pointer
+CFLAGS ?= $(OPTFLAGS) -Wall
+TARGET := thumbulator
+HOST_FLAGS :=
+HOST_LIBS :=
 
-clean :
-	rm -f thumbulator thumbulator.o
-	rm -f output.vcd
+ifneq ($(filter cosmocc cosmocc.exe,$(notdir $(firstword $(CC)))),)
+GUI ?= 0
+else
+GUI ?= 1
+endif
 
-# vim:set noet:
+MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifneq ($(or $(findstring mingw,$(MACHINE)),$(findstring windows,$(MACHINE))),)
+TARGET := thumbulator.exe
+HOST_LIBS += -lws2_32
+ifeq ($(GUI),1)
+HOST_LIBS += -lgdi32 -luser32
+endif
+else
+HOST_FLAGS += -pthread
+ifeq ($(GUI),1)
+ifeq ($(shell uname -s),Darwin)
+HOST_LIBS += -framework AppKit -framework Foundation -framework CoreGraphics -lobjc
+else
+HOST_LIBS += -lX11
+endif
+endif
+endif
 
+$(TARGET): thumbulator.c $(if $(filter 1,$(GUI)),fenster.h)
+	$(CC) $(CPPFLAGS) -DHAVE_FENSTER=$(GUI) $(CFLAGS) $(HOST_FLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS) $(HOST_LIBS)
 
-
-
+.PHONY: clean
+clean:
+	rm -f thumbulator thumbulator.exe thumbulator.o output.vcd

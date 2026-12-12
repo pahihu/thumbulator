@@ -1,17 +1,25 @@
+#ifndef _WIN32
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#else
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include <ctype.h>
-#include <getopt.h>
-#include <sys/select.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -19,22 +27,41 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <assert.h>
+
+#ifndef _WIN32
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <pthread.h>
-
-#ifndef INADDR_ANY
-#define INADDR_ANY  0
 #endif
 
-#ifndef HAVE_X11
-#define HAVE_X11	0
+#ifndef HAVE_FENSTER
+#define HAVE_FENSTER 0
 #endif
-#if HAVE_X11
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
+#if HAVE_FENSTER
+#include "fenster.h"
+#endif
+
+#ifdef _WIN32
+typedef SOCKET HostSocket;
+#define BAD_SOCKET INVALID_SOCKET
+#define socket_close closesocket
+#define socket_nfds(s) 0 /* Winsock ignores select's first argument. */
+#define disk_seek _lseeki64
+#else
+typedef int HostSocket;
+#define BAD_SOCKET (-1)
+#define socket_close close
+#define socket_nfds(s) ((s) + 1)
+#define disk_seek lseek
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 #endif
 
 unsigned int read32 ( unsigned int );
+void dump_counters(void);
 
 unsigned int read_register ( unsigned int );
 
@@ -116,13 +143,15 @@ void handle_disk(unsigned int wr);
 #define MAX_DISK    4
 unsigned int disk_count;
 int disk_fd[MAX_DISK];
-off_t disk_size[MAX_DISK];
+int64_t disk_size[MAX_DISK];
 unsigned int disk_status;
 unsigned int disk_buffer[128];
 unsigned int disk_offset_low, disk_offset_high;
 unsigned int disk_ide_id;
 
-unsigned int *frame_buffer;
+#define FB_BYTES_MAX 0x00F00000u
+static uint32_t *frame_buffer;
+static unsigned int fb_pixels;
 unsigned int fb_width, fb_height;
 unsigned int fb_port;
 
@@ -147,7 +176,6 @@ const char *output_file_name;
 
 #define THOR_MAXINPUT   (64 * 1024)
 
-int read_fd, write_fd, error_fd;
 unsigned char input_buffer[THOR_MAXINPUT];
 typedef enum {EvtKey, EvtButton} EvtType;
 typedef struct {
@@ -156,7 +184,9 @@ typedef struct {
 } INPUT_EVENT;
 INPUT_EVENT input_event[THOR_MAXINPUT];
 size_t input_read_ptr = 0, input_write_ptr = 0;
-int socket_fd = -1;
+static HostSocket console_socket = BAD_SOCKET;
+static int console_input_open = 1;
+static int pending_console_byte = -1;
 
 unsigned long clks;
 unsigned long instructions;
@@ -169,26 +199,37 @@ unsigned long systick_ints;
 unsigned int symaddr[4096];
 char *symbols[4096];
 
-#if HAVE_X11
-Display *xDisplay;
-Window xWin;
-XImage *xImg;
-int xScreenNum, imgWidth, imgHeight;
-#endif
-/* POSIX socket transport for the ESP-AT UART, adapted from
-   Oberon07-tools/lib/TCPSockets.c. Only DNS runs on worker threads. */
-#define BAD_SOCKET (-1)
+/* ESP-AT socket transport adapted from Oberon07-tools/lib/TCPSockets.c.
+   Only DNS runs on worker threads. */
+#ifdef _WIN32
+static SRWLOCK resolver_lock = SRWLOCK_INIT;
+#define ESP_LOCK() AcquireSRWLockExclusive(&resolver_lock)
+#define ESP_UNLOCK() ReleaseSRWLockExclusive(&resolver_lock)
+static int socket_error(void) { return WSAGetLastError(); }
+static int busy(int e) {
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS ||
+           e == WSAEALREADY || e == WSAEINTR;
+}
+static uint32_t esp_milliseconds(void) { return (uint32_t)GetTickCount64(); }
+static int nonblocking(HostSocket s) {
+    u_long mode = 1;
+    return ioctlsocket(s, FIONBIO, &mode);
+}
+#else
 static pthread_mutex_t resolver_lock = PTHREAD_MUTEX_INITIALIZER;
 #define ESP_LOCK() ((void)pthread_mutex_lock(&resolver_lock))
 #define ESP_UNLOCK() ((void)pthread_mutex_unlock(&resolver_lock))
 static int socket_error(void) { return errno; }
-static int busy(int e) { return e == EWOULDBLOCK || e == EAGAIN || e == EINPROGRESS || e == EALREADY || e == EINTR; }
+static int busy(int e) {
+    return e == EWOULDBLOCK || e == EAGAIN || e == EINPROGRESS ||
+           e == EALREADY || e == EINTR;
+}
 static uint32_t esp_milliseconds(void) {
     struct timespec ts = {0};
     (void)clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)((uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
-static int nonblocking(int s) {
+static int nonblocking(HostSocket s) {
     int flags = fcntl(s, F_GETFL);
     if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
     /* Do not inherit sockets across exec. */
@@ -196,6 +237,7 @@ static int nonblocking(int s) {
     if (flags >= 0) (void)fcntl(s, F_SETFD, flags | FD_CLOEXEC);
     return 0;
 }
+#endif
 
 #ifndef INADDR_LOOPBACK
 #define INADDR_LOOPBACK (0x7f000001u)
@@ -211,7 +253,7 @@ typedef struct {
     int resolver_state, resolver_error;
     char host[256], service[8];
     struct addrinfo *addresses, *next;
-    int socket;
+    HostSocket socket;
     EspPhase phase;
     uint32_t started;
     struct sockaddr_in peer;
@@ -220,7 +262,7 @@ typedef struct {
 } Link;
 static Link links[ESP_LINKS];
 static int sockets_initialized;
-static int listener = BAD_SOCKET;
+static HostSocket listener = BAD_SOCKET;
 
 static void esp_resolve(Link *p)
 {
@@ -242,14 +284,45 @@ static void esp_resolve(Link *p)
     }
     ESP_UNLOCK();
 }
-static void *resolver_thread(void *arg) { esp_resolve((Link *)arg); return NULL; }
+#ifdef _WIN32
+static unsigned __stdcall resolver_thread(void *arg) {
+    esp_resolve(arg);
+    return 0;
+}
+
+static int start_resolver(Link *p)
+{
+    uintptr_t thread = _beginthreadex(NULL, 0, resolver_thread, p, 0, NULL);
+    if (!thread) return -1;
+    CloseHandle((HANDLE)thread);
+    return 0;
+}
+#else
+static void *resolver_thread(void *arg) {
+    esp_resolve(arg);
+    return NULL;
+}
+
+static int start_resolver(Link *p)
+{
+    pthread_t thread;
+    pthread_attr_t attr;
+    int result;
+
+    if (pthread_attr_init(&attr) != 0) return -1;
+    result = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!result) result = pthread_create(&thread, &attr, resolver_thread, p);
+    (void)pthread_attr_destroy(&attr);
+    return result ? -1 : 0;
+}
+#endif
 
 static void esp_socket_close(int id)
 {
     Link *p;
     if (!sockets_initialized || id < 0 || id >= ESP_LINKS) return;
     p = &links[id];
-    if (p->socket != BAD_SOCKET) close(p->socket);
+    if (p->socket != BAD_SOCKET) socket_close(p->socket);
     p->socket = BAD_SOCKET;
     p->phase = ESP_CLOSED;
     p->accepted = 0;
@@ -266,7 +339,7 @@ static void esp_socket_close(int id)
 static void esp_socket_stop_listener(void)
 {
     int i;
-    if (listener != BAD_SOCKET) close(listener);
+    if (listener != BAD_SOCKET) socket_close(listener);
     listener = BAD_SOCKET;
     for (i = 0; i < ESP_LINKS; ++i) {
         if (links[i].accepted) esp_socket_close(i);
@@ -276,11 +349,11 @@ static void esp_socket_stop_listener(void)
 static int esp_socket_listen(int port)
 {
     struct sockaddr_in address;
-    int s;
+    HostSocket s;
     if (port < 1 || port > 65535 || listener != BAD_SOCKET) return -1;
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == BAD_SOCKET) return -1;
-    { int one = 1; (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); }
+    { int one = 1; (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one); }
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -288,7 +361,7 @@ static int esp_socket_listen(int port)
     if (nonblocking(s) != 0 ||
         bind(s, (const struct sockaddr *)&address, sizeof address) != 0 ||
         listen(s, 1) != 0) {
-        close(s);
+        socket_close(s);
         return -1;
     }
     listener = s;
@@ -298,7 +371,7 @@ static int esp_socket_listen(int port)
 static int esp_socket_accept(void)
 {
     int i, id = -1;
-    int s;
+    HostSocket s;
     if (listener == BAD_SOCKET) return -1;
     for (i = 0; i < ESP_LINKS; ++i) {
         if (links[i].accepted) return -1;
@@ -307,9 +380,9 @@ static int esp_socket_accept(void)
     if (id < 0) return -1;
     s = accept(listener, NULL, NULL);
     if (s == BAD_SOCKET) return -1;
-    if (nonblocking(s) != 0) { close(s); return -1; }
+    if (nonblocking(s) != 0) { socket_close(s); return -1; }
 #ifdef SO_NOSIGPIPE
-    { int one = 1; (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+    { int one = 1; (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one); }
 #endif
     links[id].socket = s;
     links[id].phase = ESP_TCP;
@@ -328,9 +401,7 @@ static int esp_socket_start(int id, const char *host, int port)
 {
     Link *p;
     size_t n;
-    int result = 0;
-    pthread_t thread;
-    pthread_attr_t attr;
+    int result;
     if (id < 0 || id >= ESP_LINKS || port < 1 || port > 65535) return -1;
     n = strlen(host);
     if (!n || n >= sizeof links[0].host) return -1;
@@ -344,12 +415,7 @@ static int esp_socket_start(int id, const char *host, int port)
     p->resolver_error = 0;
     p->started = esp_milliseconds();
     p->phase = ESP_RESOLVING;
-    if (pthread_attr_init(&attr) != 0) result = -1;
-    else {
-        if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0 ||
-            pthread_create(&thread, &attr, resolver_thread, p) != 0) result = -1;
-        (void)pthread_attr_destroy(&attr);
-    }
+    result = start_resolver(p);
     if (result) { p->resolver_state = 0; p->phase = ESP_CLOSED; }
     ESP_UNLOCK();
     return result;
@@ -372,9 +438,15 @@ static int try_address(Link *p)
         p->next = a->ai_next;
         p->socket = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (p->socket == BAD_SOCKET) continue;
-        if (p->socket >= FD_SETSIZE) { close(p->socket); p->socket = BAD_SOCKET; continue; }
+#ifndef _WIN32
+        if (p->socket >= FD_SETSIZE) {
+            socket_close(p->socket);
+            p->socket = BAD_SOCKET;
+            continue;
+        }
+#endif
 #ifdef SO_NOSIGPIPE
-        { int one = 1; (void)setsockopt(p->socket, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+        { int one = 1; (void)setsockopt(p->socket, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one); }
 #endif
         if (nonblocking(p->socket) == 0) {
             result = connect(p->socket, a->ai_addr, a->ai_addrlen);
@@ -382,7 +454,7 @@ static int try_address(Link *p)
             error = socket_error();
             if (busy(error)) { p->phase = ESP_CONNECTING; return 0; }
         }
-        close(p->socket);
+        socket_close(p->socket);
         p->socket = BAD_SOCKET;
     }
     release_addresses(p);
@@ -414,12 +486,12 @@ static int esp_socket_poll(int id)
     FD_ZERO(&wr); FD_ZERO(&ex);
     FD_SET(p->socket, &wr); FD_SET(p->socket, &ex);
     zero.tv_sec = 0; zero.tv_usec = 0;
-    result = select(p->socket + 1, NULL, &wr, &ex, &zero);
+    result = select(socket_nfds(p->socket), NULL, &wr, &ex, &zero);
     if (result == 0 || (result < 0 && busy(socket_error()))) return 0;
     if (result > 0 && getsockopt(p->socket, SOL_SOCKET, SO_ERROR, (char *)&error, &length) == 0 && !error) {
         p->phase = ESP_TCP; release_addresses(p); return 1;
     }
-    close(p->socket); p->socket = BAD_SOCKET;
+    socket_close(p->socket); p->socket = BAD_SOCKET;
     return try_address(p);
 }
 
@@ -455,7 +527,7 @@ static int esp_ipv4(struct sockaddr_in *address, const char *host, int port)
 static int esp_socket_udp_start(int id, const char *host, int port, int local, int mode)
 {
     Link *p;
-    int s;
+    HostSocket s;
     struct sockaddr_in address, peer;
     int one = 1;
     if (id < 0 || id >= ESP_LINKS || port < 1 || port > 65535 ||
@@ -470,7 +542,7 @@ static int esp_socket_udp_start(int id, const char *host, int port, int local, i
     if (nonblocking(s) != 0 ||
         setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one) != 0 ||
         bind(s, (const struct sockaddr *)&address, sizeof address) != 0) {
-        close(s);
+        socket_close(s);
         return -1;
     }
     p->socket = s;
@@ -506,7 +578,11 @@ static int esp_socket_udp_receive(int id, unsigned char *data, unsigned char *pe
                       (struct sockaddr *)&source, &length);
     if (n < 0) {
         error = socket_error();
+#ifdef _WIN32
+        if (error == WSAECONNRESET || error == WSAECONNREFUSED || error == WSAEMSGSIZE) return 0;
+#else
         if (error == ECONNREFUSED) return 0;
+#endif
         return busy(error) ? 0 : -1;
     }
     if (n > ESP_PAYLOAD_MAX) return 0;
@@ -521,10 +597,20 @@ static int esp_socket_udp_receive(int id, unsigned char *data, unsigned char *pe
     return n + 1;
 }
 
-static void esp_sockets_init(void)
+static void init_sockets(void)
 {
     int i;
     if (sockets_initialized) return;
+#ifdef _WIN32
+    WSADATA data;
+    int error = WSAStartup(MAKEWORD(2, 2), &data);
+    if (error != 0) {
+        fprintf(stderr, "Cannot initialize Winsock (error %d)\n", error);
+        exit(1);
+    }
+    /* Winsock must remain available until the process exits, including
+       for detached DNS resolvers that may still be running. */
+#endif
     for (i = 0; i < ESP_LINKS; ++i) links[i].socket = BAD_SOCKET;
     sockets_initialized = 1;
     (void)atexit(esp_socket_close_all);
@@ -951,95 +1037,53 @@ int input_char(int c, EvtType typ, int X, int Y)
     return c;
 }
 //-------------------------------------------------------------------
-void fb_open(int width, int height, char *data)
+#if HAVE_FENSTER
+static struct fenster window;
+static uint32_t last_frame;
+
+static void fb_key(int key, int x, int y)
 {
-#if HAVE_X11
-    imgWidth = width; imgHeight = height;
-
-	xDisplay = XOpenDisplay(NULL);
-	xScreenNum = DefaultScreen(xDisplay);
-	Window root = RootWindow(xDisplay,xScreenNum);
-	Visual *visual = DefaultVisual(xDisplay,xScreenNum);
-
-	xImg = XCreateImage(xDisplay,visual,DefaultDepth(xDisplay,xScreenNum),ZPixmap,0,data,imgWidth,imgHeight,32,0);
-    for (int x = 0; x < imgWidth; x++)
-        for (int y = 0; y < imgHeight; y++) {
-            unsigned  z = x + y;
-            XPutPixel(xImg, x, y, (z << 16) + (x << 8)+y);
-        }
-
-	xWin = XCreateSimpleWindow(xDisplay,root,50,50,imgWidth,imgHeight,1,0,0);
-	XSelectInput(xDisplay,xWin,ExposureMask|StructureNotifyMask|KeyPressMask|ButtonPressMask);
-	XMapWindow(xDisplay,xWin);
-#endif
+    input_char(key, EvtKey, x, y);
 }
-//-------------------------------------------------------------------
-void fb_flush()
-{
-#if HAVE_X11
-    XFlush(xDisplay);
-#endif
-}
-//-------------------------------------------------------------------
-int fb_qevent()
-{
-#if HAVE_X11
-    XEvent event;
 
-    fb_flush();
-    while (XCheckMaskEvent(xDisplay,-1,&event)) {
-	    if (event.type == Expose ||
-            event.type == MappingNotify ||
-            event.type == KeyPress ||
-            event.type == ButtonPress)
-        {
-            XPutBackEvent(xDisplay,&event);
-            return 1;
-        }
+static void fb_button(int button, int x, int y)
+{
+    input_char(128 + button, EvtButton, x, y);
+}
+
+static void fb_close(void)
+{
+    fenster_close(&window);
+    free(frame_buffer);
+}
+
+static void fb_open(void)
+{
+    window.title = "Thumbulator";
+    window.width = fb_width;
+    window.height = fb_height;
+    window.buf = frame_buffer;
+    window.on_key = fb_key;
+    window.on_button = fb_button;
+    if (fenster_open(&window) != 0) {
+        fprintf(stderr, "Cannot open the Thumbulator window\n");
+        exit(1);
     }
-#endif
-    return 0;
+    last_frame = esp_milliseconds() - 16;
+    atexit(fb_close);
 }
-//-------------------------------------------------------------------
-int fb_event()
-{
-#if HAVE_X11
-	XEvent event;
 
-    fb_flush();
-    while (1) {
-        XNextEvent(xDisplay,&event);
-	    if(event.type == Expose)
-	    {
-	        XPutImage(xDisplay,xWin,DefaultGC(xDisplay,xScreenNum),xImg,0,0,0,0,imgWidth,imgHeight);
-            return 0;
-	    }
-        else if (event.type == MappingNotify) {
-            XRefreshKeyboardMapping(&event.xmapping);
-            return 0;
-        }
-        else if (event.type == KeyPress) {
-            // KeySym sym = XLookupKeysym(&event.xkey,0);
-            KeySym ksym;
-            char buf[8];
-            if (XLookupString(&event.xkey, buf, 1, &ksym, NULL))
-                return input_char(buf[0], EvtKey, event.xkey.x, event.xkey.y);
-            return 0;
-        } else if (event.type == ButtonPress) {
-            return input_char(128 + event.xbutton.button, EvtButton, event.xkey.x, event.xkey.y);
-        }
-    }
-#endif
-    return 0;
-}
-//-------------------------------------------------------------------
-void fb_close()
+static void fb_poll(void)
 {
-#if HAVE_X11
-    XDestroyWindow(xDisplay, xWin);
-    XCloseDisplay(xDisplay);
-#endif
+    uint32_t now = esp_milliseconds();
+    if (now - last_frame < 16) return;
+    last_frame = now;
+    if (fenster_loop(&window) != 0) {
+        dump_counters();
+        exit(0);
+    }
 }
+#endif
 //-------------------------------------------------------------------
 void init_syms()
 {
@@ -1284,6 +1328,74 @@ if(DBUGRAM) fprintf(stderr,"write16(0x%08X,0x%04X)\n",addr,data);
     exit(1);
 }
 //-------------------------------------------------------------------
+/* Return 1 for a byte, 0 if temporarily idle, and -1 for EOF or failure. */
+static int read_console_byte(unsigned char *byte)
+{
+    int n;
+    if (console_socket != BAD_SOCKET) {
+        n = recv(console_socket, (char *)byte, 1, 0);
+        return (n < 0 && busy(socket_error())) ? 0 : (n == 1 ? 1 : -1);
+    }
+#ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    static unsigned int repeats;
+    static unsigned char key;
+    DWORD count, mode;
+
+    if (repeats) {
+        --repeats;
+        *byte = key;
+        return 1;
+    }
+    if (GetConsoleMode(input, &mode)) {
+        INPUT_RECORD event;
+        for (;;) {
+            if (!PeekConsoleInputA(input, &event, 1, &count)) return -1;
+            if (!count) return 0;
+            if (!ReadConsoleInputA(input, &event, 1, &count)) return -1;
+            if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown &&
+                event.Event.KeyEvent.uChar.AsciiChar) {
+                key = event.Event.KeyEvent.uChar.AsciiChar;
+                if (key == '\r') key = '\n';
+                repeats = event.Event.KeyEvent.wRepeatCount;
+                if (repeats) --repeats;
+                *byte = key;
+                return 1;
+            }
+        }
+    }
+    if (GetFileType(input) == FILE_TYPE_PIPE) {
+        if (!PeekNamedPipe(input, NULL, 0, NULL, &count, NULL)) return -1;
+        if (!count) return 0;
+    }
+#endif
+    n = read(STDIN_FILENO, byte, 1);
+    return (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+           ? 0 : (n == 1 ? 1 : -1);
+}
+
+static int console_read(unsigned char *byte)
+{
+    if (pending_console_byte < 0) return read_console_byte(byte);
+    *byte = (unsigned char)pending_console_byte;
+    pending_console_byte = -1;
+    return 1;
+}
+
+static void console_write(unsigned char byte)
+{
+    if (console_socket != BAD_SOCKET) {
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+        (void)send(console_socket, (const char *)&byte, 1, flags);
+    } else {
+        (void)write(STDOUT_FILENO, &byte, 1);
+    }
+}
+
+//-------------------------------------------------------------------
 void write32 ( unsigned int addr, unsigned int data )
 {
 if(DBUG) fprintf(stderr,"write32(0x%08X,0x%08X)\n",addr,data);
@@ -1295,7 +1407,8 @@ if(DBUG) fprintf(stderr,"write32(0x%08X,0x%08X)\n",addr,data);
         case PERIPH_START: //periph
             if (0xE2000000 <= addr && addr < 0xE2F00000) /* frame buffer */
             {
-                frame_buffer[(addr - 0xE2000000) >> 2] = data;
+                unsigned int pixel = (addr - 0xE2000000) >> 2;
+                if (pixel < fb_pixels) frame_buffer[pixel] = data;
             }
             if (0xE3004000 <= addr && addr < 0xE3004200) /* disk buffer */
             {
@@ -1307,10 +1420,10 @@ if(DBUG) fprintf(stderr,"write32(0x%08X,0x%08X)\n",addr,data);
 if(DISS)
 {
                     fprintf(stderr,"uart: [");
-                    write(error_fd, &data, 1);
+                    fputc((unsigned char)data, stderr);
                     fprintf(stderr,"]\n");
 }
-                    write(write_fd, &data, 1);
+                    console_write((unsigned char)data);
                     break;
 
                 case ESP_AT_TX:
@@ -1455,7 +1568,8 @@ if(DBUGRAMW) fprintf(stderr,"0x%08X\n",data);
         {
             if (0xE2000000 <= addr && addr < 0xE2F00000) /* frame buffer */
             {
-                return frame_buffer[(addr - 0xE2000000) >> 2];
+                unsigned int pixel = (addr - 0xE2000000) >> 2;
+                return pixel < fb_pixels ? frame_buffer[pixel] : 0;
             }
             if (0xE3004000 <= addr && addr < 0xE3004200) /* disk buffer */
             {
@@ -1465,7 +1579,7 @@ if(DBUGRAMW) fprintf(stderr,"0x%08X\n",data);
             {
                 case PERIPH_START + 4:  /* read next char */
                 {
-if (DBUGUART) printf("uart: [%lu %lu ", input_read_ptr, input_write_ptr);
+if (DBUGUART) printf("uart: [%u %u ", (unsigned int)input_read_ptr, (unsigned int)input_write_ptr);
                     if (input_read_ptr != input_write_ptr) {
                         data = input_buffer[input_read_ptr++];
                         if (input_read_ptr == THOR_MAXINPUT) input_read_ptr = 0;
@@ -1486,7 +1600,12 @@ if (DBUG) fprintf(stderr, "%08x\n", data);
                 }
                 case PERIPH_START + 12: /* read a single char */
                 {
-                    read(read_fd, &data, 1);
+                    unsigned char byte;
+                    if (console_input_open) {
+                        int n = console_read(&byte);
+                        if (n == 1) data = byte;
+                        if (n < 0) console_input_open = 0;
+                    }
 if (DBUG) fprintf(stderr, "%08x\n", data);
                     return (data);
                 }
@@ -1651,22 +1770,34 @@ void do_vflag_bit ( unsigned int x )
    if(x) cpsr|=CPSR_V; else cpsr&=~CPSR_V;
 }
 //-------------------------------------------------------------------
+static void wait_for_host_input(void);
+
 void wait_for_input(void)
 {
-    fd_set s_rd;
-
-    if (input_read_ptr == input_write_ptr) {
-        FD_ZERO(&s_rd);
-        FD_SET(read_fd, &s_rd);
-        select(read_fd + 1, &s_rd, NULL, NULL, NULL);
+    while (input_read_ptr == input_write_ptr) {
+#if HAVE_FENSTER
+        if (frame_buffer) fb_poll();
+#endif
+        if (input_read_ptr != input_write_ptr) return;
+        if (console_input_open) {
+            unsigned char byte;
+            int n = console_read(&byte);
+            /* Keep this byte available to either guest console read path. */
+            if (n == 1) {
+                pending_console_byte = byte;
+                return;
+            }
+            if (n < 0) console_input_open = 0;
+        }
+        if (!console_input_open && !frame_buffer) return;
+        wait_for_host_input();
     }
 }
 //-------------------------------------------------------------------
 void handle_disk(unsigned int wr)
 {
-    ssize_t rc;
+    int rc;
     int fd;
-    off_t off;
 
     disk_status = 0;
 
@@ -1677,8 +1808,7 @@ void handle_disk(unsigned int wr)
     uint64_t offset = ((uint64_t)disk_offset_high << 32) | disk_offset_low;
     if (disk_size[disk_ide_id] < 0 || offset > (uint64_t)disk_size[disk_ide_id])
         return;
-    off = lseek(fd, (off_t)offset, SEEK_SET);
-    if (-1 == off)
+    if (disk_seek(fd, (int64_t)offset, SEEK_SET) < 0)
         return;
 
     if (wr)
@@ -4852,46 +4982,54 @@ int reset ( void )
     return(0);
 }
 //-------------------------------------------------------------------
-static void poll_host_input(int *input_open)
+static void poll_host_input(void)
 {
-    char c;
-    ssize_t n;
-
-    while (frame_buffer && fb_qevent())
-        fb_event();
-    if (*input_open) {
-        while ((n = read(read_fd, &c, 1)) == 1)
-            input_char(c, EvtKey, -1, -1);
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-            *input_open = 0;
+#if HAVE_FENSTER
+    if (frame_buffer) fb_poll();
+#endif
+    if (console_input_open) {
+        unsigned char byte;
+        while ((input_write_ptr + 1) % THOR_MAXINPUT != input_read_ptr) {
+            int n = console_read(&byte);
+            if (n <= 0) {
+                if (n < 0) console_input_open = 0;
+                break;
+            }
+            input_char(byte, EvtKey, -1, -1);
+        }
     }
 }
 
-static void wait_for_host_input(int input_open)
+static void wait_for_host_input(void)
 {
+    struct timeval interval = {0, 10000};
+#ifdef _WIN32
+    if (!console_input_open || console_socket == BAD_SOCKET) {
+        Sleep(10);
+        return;
+    }
+#endif
     fd_set fds;
     int nfds = 0;
 
     FD_ZERO(&fds);
-    if (input_open) {
-        FD_SET(read_fd, &fds);
-        nfds = read_fd + 1;
-    }
-#if HAVE_X11
-    if (frame_buffer) {
-        int xfd = ConnectionNumber(xDisplay);
-        FD_SET(xfd, &fds);
-        if (xfd >= nfds) nfds = xfd + 1;
-    }
+    if (console_input_open) {
+        if (console_socket != BAD_SOCKET) {
+            FD_SET(console_socket, &fds);
+            nfds = socket_nfds(console_socket);
+        }
+#ifndef _WIN32
+        else {
+            FD_SET(STDIN_FILENO, &fds);
+            nfds = STDIN_FILENO + 1;
+        }
 #endif
-    select(nfds, &fds, NULL, NULL, NULL);
+    }
+    select(nfds, &fds, NULL, NULL, frame_buffer ? &interval : NULL);
 }
 
 int run ( void )
 {
-    int input_open = 1;
-
-    esp_sockets_init();
     esp_reset();
     reset();
     while(1)
@@ -4899,7 +5037,7 @@ int run ( void )
         unsigned long previous_clks;
 
         if (waiting != NoWait || (instructions & 0x7F) == 0)
-            poll_host_input(&input_open);
+            poll_host_input();
 
         if (waiting != NoWait) {
             // Queued console input can wake WFI without a guest IRQ vector.
@@ -4925,7 +5063,7 @@ int run ( void )
                 wake = 1;
             }
             if (!wake) {
-                wait_for_host_input(input_open);
+                wait_for_host_input();
                 continue;
             }
             waiting = NoWait;
@@ -4955,21 +5093,30 @@ int run ( void )
 //-------------------------------------------------------------------
 unsigned int load_binary(unsigned int addr, const char *name)
 {
-	int f;
-	int r;
-	struct stat st;
-
-	f = open(name, O_RDONLY);
-	if (f < 0) {
-		perror("Can't open file:");
-		exit(1);
-	}
-	fstat(f, &st);
-    r = st.st_size;
-	memset(&rom[addr >> 1], 0x0a0a, (r + 1) & ~0x1);
-	r = read(f, &rom[addr >> 1], r);
-	close(f);
-	return (r + 1) & ~0x1;
+    int fd = open(name, O_RDONLY | O_BINARY);
+    if (fd < 0) {
+        perror(name);
+        exit(1);
+    }
+    int64_t size = disk_seek(fd, 0, SEEK_END);
+    if ((addr & 1) || addr > ROMSIZE || size < 0 || size > ROMSIZE - addr ||
+        disk_seek(fd, 0, SEEK_SET) < 0) {
+        fprintf(stderr, "ROM does not fit at 0x%08x: %s\n", addr, name);
+        exit(1);
+    }
+    unsigned char *dest = (unsigned char *)&rom[addr >> 1];
+    if (size & 1) dest[size] = 0x0a;
+    for (int offset = 0; offset < size;) {
+        int n = read(fd, dest + offset, (unsigned int)(size - offset));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            fprintf(stderr, "Cannot read ROM: %s\n", name);
+            exit(1);
+        }
+        offset += n;
+    }
+    close(fd);
+    return ((unsigned int)size + 1) & ~1u;
 }
 //-------------------------------------------------------------------
 unsigned int htoi(const char *h)
@@ -4986,42 +5133,55 @@ unsigned int htoi(const char *h)
 	return r;
 }
 //-------------------------------------------------------------------
-int start_server(int port)
+static void stop_server(void)
 {
-	struct sockaddr_in server, client;
-	socklen_t c;
-	int t = 1;
-
-	socket_fd = socket(AF_INET, SOCK_STREAM, 0);
-	server.sin_family = AF_INET;
-	server.sin_addr.s_addr = INADDR_ANY;
-	server.sin_port = htons(port);
-	if (bind(socket_fd, (struct sockaddr *) &server, sizeof(server)) < 0) {
-		perror("Failed to bind");
-		exit(1);
-	}
-	if (listen(socket_fd, 1) < 0) {
-		perror("Failed to listen");
-		exit(1);
-	}
-	setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &t,sizeof(int));
-	c = sizeof(struct sockaddr_in);
-	fprintf(stderr, "Waiting for connection\n");
-	read_fd = accept(socket_fd, (struct sockaddr *) &client, (socklen_t *) &c);
-	write_fd = read_fd;
-	fprintf(stderr, "Connected\n");
-    return 0;
+    socket_close(console_socket);
 }
-//-------------------------------------------------------------------
-void stop_server(void)
+
+static void start_server(int port)
 {
-	shutdown(read_fd, SHUT_RDWR);
-	close(read_fd);
-	close(socket_fd);
+    struct sockaddr_in address = {0};
+    int reuse = 1;
+
+    if (console_socket != BAD_SOCKET || port < 1 || port > 65535) {
+        fprintf(stderr, "Specify one TCP console port between 1 and 65535\n");
+        exit(1);
+    }
+    HostSocket server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server == BAD_SOCKET) {
+        fprintf(stderr, "Cannot create TCP console socket (error %d)\n", socket_error());
+        exit(1);
+    }
+    (void)setsockopt(server, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof reuse);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((uint16_t)port);
+    if (bind(server, (const struct sockaddr *)&address, sizeof address) != 0 ||
+        listen(server, 1) != 0) {
+        fprintf(stderr, "Cannot listen on TCP port %d (error %d)\n", port, socket_error());
+        socket_close(server);
+        exit(1);
+    }
+    fprintf(stderr, "Waiting for connection\n");
+    console_socket = accept(server, NULL, NULL);
+    socket_close(server);
+    if (console_socket == BAD_SOCKET || nonblocking(console_socket) != 0
+#ifndef _WIN32
+        || console_socket >= FD_SETSIZE
+#endif
+    ) {
+        fprintf(stderr, "Cannot initialize TCP console connection\n");
+        exit(1);
+    }
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(console_socket, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&reuse, sizeof reuse);
+#endif
+    atexit(stop_server);
+    fprintf(stderr, "Connected\n");
 }
 //-------------------------------------------------------------------
 const char options[] =
-#if HAVE_X11
+#if HAVE_FENSTER
 	"c:d:e:f:g:h:m:o:p:rsv?"
 #else
 	"c:d:e:f:h:m:o:p:rsv?"
@@ -5036,7 +5196,7 @@ static void usage()
     fprintf(stderr, "    -d <dump.out>      set dump output file name\n");
     fprintf(stderr, "    -e <entry>         set entry address\n");
     fprintf(stderr, "    -f <freq>          set CPU frequency in Hz (default 8MHz)\n");
-#if HAVE_X11
+#if HAVE_FENSTER
     fprintf(stderr, "    -g WxH             init gfx framebuffer\n");
 #endif
     fprintf(stderr, "    -h <disk.img>      set next disk image\n");
@@ -5055,7 +5215,7 @@ void handle_cmd_line(int argc, char *argv[])
 	int i, c, fd;
     const char *p, *opt, *optarg;
 	unsigned int org = 0;
-    off_t off;
+    int64_t off;
 
     if (1 == argc)
         usage();
@@ -5081,46 +5241,39 @@ void handle_cmd_line(int argc, char *argv[])
 		case 'd': output_file_name = optarg; break;
 		case 'e': entry = htoi(optarg); break;
         case 'f': cpuhz = atoi(optarg); break;
-#if HAVE_X11
-        case 'g':
-            {
-                char tmp[128];
-                int mem_size;
-
-                strcpy(tmp, optarg);
-                p = strchr(tmp, 'x');
-                if (NULL == p) {
-                    fprintf(stderr,"Define the resolution as WxH!");
-                    exit(1);
-                }
-                *p = 0;
-                fb_width  = atoi(tmp); fb_height = atoi(p + 1);
-                mem_size = fb_width * fb_height * 4;
-                if (mem_size > 15*1024*1024) {
-                    fprintf(stderr, "Max. 15MB frame buffer supported!");
-                    exit(1);
-                }
-                frame_buffer = malloc(mem_size);
-                if (NULL == frame_buffer) {
-                    fprintf(stderr, "Cannot allocate frame buffer!");
-                    exit(1);
-                }
+#if HAVE_FENSTER
+        case 'g': {
+            char *end;
+            const char *height;
+            unsigned long w = strtoul(optarg, &end, 10);
+            if (*end != 'x' || !isdigit((unsigned char)optarg[0])) {
+                fprintf(stderr, "Framebuffer size must be WxH\n");
+                exit(1);
             }
+            height = end + 1;
+            unsigned long h = strtoul(height, &end, 10);
+            if (*end || !isdigit((unsigned char)height[0]) || !w || !h || w > FB_BYTES_MAX / 4 / h) {
+                fprintf(stderr, "Invalid framebuffer size (maximum 15 MiB)\n");
+                exit(1);
+            }
+            fb_width = (unsigned int)w;
+            fb_height = (unsigned int)h;
             break;
+        }
 #endif
         case 'h':
             if (disk_count == MAX_DISK) {
                 fprintf(stderr, "Not enough disk slots (max. %d)!", MAX_DISK);
                 exit(1);
             }
-            fd = open(optarg, O_RDWR);
+            fd = open(optarg, O_RDWR | O_BINARY);
             if (fd < 0) {
                 fprintf(stderr, "Cannot open %s!", optarg);
                 exit(1);
             }
             disk_fd[disk_count] = fd;
-            off = lseek(fd, 0, SEEK_END);
-            disk_size[disk_count++] = off - sizeof(disk_buffer);
+            off = disk_seek(fd, 0, SEEK_END);
+            disk_size[disk_count++] = off < 0 ? -1 : off - (int64_t)sizeof(disk_buffer);
             break;
 		case 'm': load_syms(optarg); break;
 		case 'o': org = htoi(optarg); break;
@@ -5136,15 +5289,12 @@ void handle_cmd_line(int argc, char *argv[])
 //-------------------------------------------------------------------
 int main ( int argc, char *argv[] )
 {
-    int ra, flags;
+    int ra;
 
     init_syms();
     output_vcd=0;
     cpuid = 0;
     cpuhz = 8000000;
-    read_fd = STDIN_FILENO;
-    write_fd = STDOUT_FILENO;
-    error_fd = STDERR_FILENO;
     memset(rom,0xFF,sizeof(rom));
     memset(ram,0x00,sizeof(ram));
     frame_buffer = NULL;
@@ -5152,9 +5302,14 @@ int main ( int argc, char *argv[] )
     disk_count = 0;
     for (ra = 0; ra < MAX_DISK; ra++)
         disk_fd[ra] = -1;
+    init_sockets();
     handle_cmd_line(argc, argv);
-    flags = fcntl(read_fd, F_GETFL, 0);
-    fcntl(read_fd, F_SETFL, flags | O_NONBLOCK);
+#ifdef _WIN32
+    _setmode(STDIN_FILENO, O_BINARY);
+    _setmode(STDOUT_FILENO, O_BINARY);
+#else
+    if (console_socket == BAD_SOCKET) (void)nonblocking(STDIN_FILENO);
+#endif
 
     if(output_vcd)
     {
@@ -5185,19 +5340,24 @@ int main ( int argc, char *argv[] )
         fprintf(fpvcd,"b0 inst\n");
     }
 
-    if (frame_buffer)
-        fb_open(fb_width, fb_height, (char*) frame_buffer);
+#if HAVE_FENSTER
+    if (fb_width) {
+        fb_pixels = fb_width * fb_height;
+        frame_buffer = calloc(fb_pixels, sizeof(*frame_buffer));
+        if (!frame_buffer) {
+            fprintf(stderr, "Cannot allocate framebuffer\n");
+            return 1;
+        }
+        fb_open();
+    }
+#endif
 
     run();
-    if (socket_fd != -1)
-        stop_server();
 
     if(output_vcd)
     {
         fclose(fpvcd);
     }
-    if (frame_buffer)
-        fb_close();
     for (ra = 0; ra < MAX_DISK; ra++)
         if (disk_fd[ra] >= 0)
             close(disk_fd[ra]);

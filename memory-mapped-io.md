@@ -20,12 +20,15 @@ instructions, starting before the first instruction.
 | `0xE0000004` | Read | Removes the oldest queued input byte. Returns zero if the queue is empty. |
 | `0xE0000008` | Read | Returns `0xFFFFFFFF` when an input byte is queued, or zero otherwise. |
 | `0xE000000C` | Read | Attempts a direct one-byte host read without consulting the queue. Returns zero if no byte is read. |
-| `0xE0000010` | Read | Type of the queued event at the head of the queue, 0 for a key or console byte and 1 for an X11 mouse button. |
+| `0xE0000010` | Read | Type of the queued event at the head of the queue, 0 for a key or console byte and 1 for a Fenster mouse button. |
 | `0xE0000014` | Read | X coordinate of the queued event. |
 | `0xE0000018` | Read | Y coordinate of the queued event. |
 
 The event registers return zero on an empty queue. Host console bytes have both
-coordinates set to `-1`. An X11 mouse button queues the byte `128 + button`.
+coordinates set to `-1`. A window mouse press queues the byte `128 + button`, where left is 1, middle
+is 2, and right is 3. Window input coordinates are relative to the upper-left
+corner of the framebuffer. Window keyboard input queues translated text bytes,
+including control characters, using the host keyboard layout.
 Check the input status to distinguish an empty queue from a queued zero byte.
 Read the event type and coordinates before consuming the byte.
 
@@ -64,15 +67,15 @@ handler, the simulator enters the handler using the vector at `0x0000003C`.
 The writable COUNTFLAG and CALIB and the current-counter write behavior are
 specific to this simulator.
 
-## X11 framebuffer
+## Fenster framebuffer
 
-Build with `HAVE_X11=1` defined for the C compiler and link with X11 to enable
-`-g <width>x<height>`. The default build has X11 disabled. The allocated
-framebuffer uses four bytes per pixel with a 15 MiB allocation limit.
+Run a graphical build with `-g <width>x<height>` to open a window. The
+framebuffer starts black and uses four bytes per pixel in `0x00RRGGBB` format,
+with the first row at the top and a 15 MiB allocation limit.
 
 | Address | Access | Behavior |
 | --- | --- | --- |
-| `0xE2000000`–`0xE2EFFFFF` | Read/write | Framebuffer aperture. The guest must enable the framebuffer and limit accesses to the allocated `width × height × 4` bytes. The simulator checks the aperture only. |
+| `0xE2000000`–`0xE2EFFFFF` | Read/write | Framebuffer aperture. Reads outside the allocated buffer return zero and writes there are ignored. |
 | `0xE2F00000` | Read/write | Framebuffer query selector. |
 | `0xE2F00010` | Read | Returns the width for selector 1, the height for selector 2, or zero for any other selector. |
 
