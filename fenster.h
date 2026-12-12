@@ -56,6 +56,7 @@ struct fenster {
   int x;
   int y;
   int mouse;
+  unsigned int buttons; /* bits 0–2 are left, middle and right */
   /* Optional press callbacks for text bytes and numbered mouse buttons. */
   void (*on_key)(int key, int x, int y);
   void (*on_button)(int button, int x, int y);
@@ -196,14 +197,20 @@ FENSTER_API int fenster_loop(struct fenster *f) {
       CGPoint xy = msg(CGPoint, ev, "locationInWindow");
       f->x = (int)xy.x;
       f->y = f->height - 1 - (int)xy.y;
-      if (type == 1 || type == 3 || type == 25) {
-        NSUInteger button = msg(NSUInteger, ev, "buttonNumber");
-        if (button == 0) f->mouse = 1;
-        if (f->on_button)
-          f->on_button(button == 0 ? 1 : button == 1 ? 3 :
-                       button == 2 ? 2 : (int)button + 1, f->x, f->y);
+      if (type == 1 || type == 2 || type == 3 || type == 4 ||
+          type == 25 || type == 26) {
+        NSUInteger native_button = msg(NSUInteger, ev, "buttonNumber");
+        int button = native_button == 0 ? 1 : native_button == 1 ? 3 :
+                     native_button == 2 ? 2 : (int)native_button + 1;
+        int down = type == 1 || type == 3 || type == 25;
+        if (button >= 1 && button <= 3) {
+          unsigned int mask = 1u << (button - 1);
+          if (down) f->buttons |= mask;
+          else f->buttons &= ~mask;
+          f->mouse = (f->buttons & 1) != 0;
+        }
+        if (down && f->on_button) f->on_button(button, f->x, f->y);
       }
-      if (type == 2) f->mouse = 0;
       break;
     }
     case 10: case 11: { /* Key down/up. */
@@ -259,19 +266,28 @@ static LRESULT CALLBACK fenster_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
   case WM_LBUTTONDOWN:
   case WM_MBUTTONDOWN:
   case WM_RBUTTONDOWN:
-    f->x = (short)LOWORD(lParam);
-    f->y = (short)HIWORD(lParam);
-    if (msg == WM_LBUTTONDOWN) f->mouse = 1;
-    if (f->on_button)
-      f->on_button(msg == WM_LBUTTONDOWN ? 1 : msg == WM_MBUTTONDOWN ? 2 : 3,
-                   f->x, f->y);
-    break;
   case WM_LBUTTONUP:
-    f->mouse = 0;
-    break;
+  case WM_MBUTTONUP:
+  case WM_RBUTTONUP:
   case WM_MOUSEMOVE:
     f->x = (short)LOWORD(lParam);
     f->y = (short)HIWORD(lParam);
+    f->buttons = ((wParam & MK_LBUTTON) ? 1u : 0u) |
+                 ((wParam & MK_MBUTTON) ? 2u : 0u) |
+                 ((wParam & MK_RBUTTON) ? 4u : 0u);
+    f->mouse = (f->buttons & 1) != 0;
+    if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+      SetCapture(hwnd);
+      if (f->on_button)
+        f->on_button(msg == WM_LBUTTONDOWN ? 1 : msg == WM_MBUTTONDOWN ? 2 : 3,
+                     f->x, f->y);
+    } else if (f->buttons == 0 && GetCapture() == hwnd) {
+      ReleaseCapture();
+    }
+    break;
+  case WM_CAPTURECHANGED:
+    f->buttons = 0;
+    f->mouse = 0;
     break;
   case WM_MOUSEWHEEL:
     if (f->on_button) {
@@ -414,6 +430,11 @@ FENSTER_API int fenster_loop(struct fenster *f) {
     case ButtonPress:
     case ButtonRelease:
       f->mouse = (ev.type == ButtonPress);
+      if (ev.xbutton.button >= 1 && ev.xbutton.button <= 3) {
+        unsigned int mask = 1u << (ev.xbutton.button - 1);
+        if (ev.type == ButtonPress) f->buttons |= mask;
+        else f->buttons &= ~mask;
+      }
       f->x = ev.xbutton.x;
       f->y = ev.xbutton.y;
       if (ev.type == ButtonPress && f->on_button)

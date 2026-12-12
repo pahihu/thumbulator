@@ -47,6 +47,7 @@ The guest drives the modem by polling the UART registers.
 | `0xE0000044` | Read | Consumes an ESP-AT response byte when RX is ready. |
 | `0xE0000048` | Read | Bit 0 signals RX-ready. Bit 1 signals TX-ready. |
 | `0xE000004C` | Read | Returns host Unix seconds as a 32-bit word. |
+| `0xE0000050` | Read | Returns host monotonic milliseconds modulo 2³². |
 
 ## SysTick and CPUID
 
@@ -77,7 +78,13 @@ with the first row at the top and a 15 MiB allocation limit.
 | --- | --- | --- |
 | `0xE2000000`–`0xE2EFFFFF` | Read/write | Framebuffer aperture. Reads outside the allocated buffer return zero and writes there are ignored. |
 | `0xE2F00000` | Read/write | Framebuffer query selector. |
-| `0xE2F00010` | Read | Returns the width for selector 1, the height for selector 2, or zero for any other selector. |
+| `0xE2F00010` | Read | Returns width (1), height (2), live pointer capability (3, value 1), a pointer snapshot button mask (4), or its X (5) and Y (6) coordinates. Other selectors return zero. |
+
+Read selector 4 first to sample the pointer. The mask includes held buttons
+and presses since the previous sample, so a press and release between samples
+is visible once. Bits 0, 1 and 2 represent left, middle and right. The signed
+snapshot coordinates are relative to the upper-left corner. When a transient
+press is sampled with no buttons still held, they give the last press position.
 
 ## Disk images
 

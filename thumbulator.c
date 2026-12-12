@@ -1040,6 +1040,8 @@ int input_char(int c, EvtType typ, int X, int Y)
 #if HAVE_FENSTER
 static struct fenster window;
 static uint32_t last_frame;
+static unsigned int mouse_presses;
+static int press_x, press_y, sampled_x, sampled_y;
 
 static void fb_key(int key, int x, int y)
 {
@@ -1048,6 +1050,11 @@ static void fb_key(int key, int x, int y)
 
 static void fb_button(int button, int x, int y)
 {
+    if (button >= 1 && button <= 3) {
+        mouse_presses |= 1u << (button - 1);
+        press_x = x;
+        press_y = y;
+    }
     input_char(128 + button, EvtButton, x, y);
 }
 
@@ -1630,6 +1637,7 @@ if (DBUG) fprintf(stderr, "%08x\n", data);
                 case ESP_AT_RX: return esp_at_read();
                 case ESP_AT_STATUS: return esp_at_status();
                 case HOST_SECONDS: return (unsigned int)time(NULL);
+                case PERIPH_START + 0x50: return esp_milliseconds();
                 case 0xE2F00000: /* frame buffer port */
                 {
                     return fb_port;
@@ -1639,6 +1647,17 @@ if (DBUG) fprintf(stderr, "%08x\n", data);
                     switch (fb_port) {
                     case 1: data = fb_width; break;
                     case 2: data = fb_height; break;
+                    case 3: data = 1; break; /* live pointer capability */
+#if HAVE_FENSTER
+                    case 4: /* Snapshot, including clicks between polls. */
+                        sampled_x = mouse_presses && !window.buttons ? press_x : window.x;
+                        sampled_y = mouse_presses && !window.buttons ? press_y : window.y;
+                        data = window.buttons | mouse_presses;
+                        mouse_presses = 0;
+                        break;
+                    case 5: data = (unsigned int)sampled_x; break;
+                    case 6: data = (unsigned int)sampled_y; break;
+#endif
                     }
                     return(data);
                 }
