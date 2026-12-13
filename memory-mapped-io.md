@@ -26,7 +26,10 @@ instructions, starting before the first instruction.
 
 The event registers return zero on an empty queue. Host console bytes have both
 coordinates set to `-1`. A window mouse press queues the byte `128 + button`, where left is 1, middle
-is 2, and right is 3. Window input coordinates are relative to the upper-left
+is 2, and right is 3. Holding Ctrl when pressing the left button reports a
+middle press in both the event queue and the pointer snapshot. The button
+stays mapped to middle until the left button is released. Window input
+coordinates are relative to the upper-left
 corner of the framebuffer. Window keyboard input queues translated text bytes,
 including control characters, using the host keyboard layout.
 Check the input status to distinguish an empty queue from a queued zero byte.

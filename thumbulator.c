@@ -1070,6 +1070,7 @@ static void fb_open(void)
     window.width = fb_width;
     window.height = fb_height;
     window.buf = frame_buffer;
+    window.ctrl_left_is_middle = 1;
     window.on_key = fb_key;
     window.on_button = fb_button;
     if (fenster_open(&window) != 0) {
